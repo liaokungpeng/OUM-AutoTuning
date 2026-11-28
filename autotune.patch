@@ -1,9 +1,9 @@
 diff --git a/OpenUtauMobile/Utils/AutoTune/AutoTuneEngine.cs b/OpenUtauMobile/Utils/AutoTune/AutoTuneEngine.cs
 new file mode 100644
-index 0000000..015efd4
+index 0000000..62d8e45
 --- /dev/null
 +++ b/OpenUtauMobile/Utils/AutoTune/AutoTuneEngine.cs
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,458 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -57,6 +57,8 @@ index 0000000..015efd4
 +        /// <summary>短于该时长（毫秒）的音符不写颤音。</summary>
 +        public float VibratoMinNoteMs = 300f;
 +
++        /// <summary>是否写入音高锚点。</summary>
++        public bool WritePitch = true;
 +        /// <summary>是否同时写入表情。</summary>
 +        public bool ApplyExpressions = false;
 +        /// <summary>
@@ -104,7 +106,10 @@ index 0000000..015efd4
 +
 +            foreach (var note in targets)
 +            {
-+                commands.Add(new SetPitchPointsCommand(part, note, BuildPitch(note, settings, random)));
++                if (settings.WritePitch)
++                {
++                    commands.Add(new SetPitchPointsCommand(part, note, BuildPitch(note, settings, random)));
++                }
 +                commands.Add(new SetVibratoCommand(part, note, BuildVibrato(note, settings)));
 +            }
 +
@@ -158,18 +163,56 @@ index 0000000..015efd4
 +        /// <summary>
 +        /// 生成清除音高锚点与颤音所需的命令。
 +        /// </summary>
-+        public static List<UCommand> BuildClearCommands(UVoicePart part, IReadOnlyList<UNote> notes)
++        /// <summary>
++        /// 清除调教：音高锚点复位、颤音关掉，并把表情恢复成默认值
++        /// （曲线写回默认值，音符级表情清空）。
++        /// </summary>
++        public static List<UCommand> BuildClearCommands(UProject project, UVoicePart part, IReadOnlyList<UNote> notes)
 +        {
 +            var commands = new List<UCommand>();
 +            if (part == null || notes == null)
 +            {
 +                return commands;
 +            }
-+            foreach (var note in notes.Where(n => n != null && !IsRest(n)))
++            var targets = notes.Where(n => n != null && !IsRest(n)).ToList();
++            if (targets.Count == 0)
++            {
++                return commands;
++            }
++            foreach (var note in targets)
 +            {
 +                commands.Add(new ResetPitchPointsCommand(part, note));
 +                var vibrato = new UVibrato { length = 0f };
 +                commands.Add(new SetVibratoCommand(part, note, vibrato));
++            }
++
++            var track = project != null && part.trackNo >= 0 && part.trackNo < project.tracks.Count
++                ? project.tracks[part.trackNo]
++                : null;
++            if (project != null && track != null)
++            {
++                int startTick = targets.Min(n => n.position);
++                int endTick = targets.Max(n => n.position + n.duration);
++                foreach (var descriptor in project.expressions.Values)
++                {
++                    if (descriptor == null)
++                    {
++                        continue;
++                    }
++                    if (descriptor.type == UExpressionType.Curve)
++                    {
++                        if (endTick > startTick)
++                        {
++                            commands.Add(new SetCurveConstantCommand(
++                                part, descriptor, startTick, endTick, (int)descriptor.defaultValue));
++                        }
++                    }
++                    else if (descriptor.type == UExpressionType.Numerical)
++                    {
++                        commands.Add(new SetNotesSameExpressionCommand(
++                            project, track, part, targets, descriptor.abbr, null));
++                    }
++                }
 +            }
 +            return commands;
 +        }
@@ -746,12 +789,848 @@ index 0000000..2e2f5db
 +        }
 +    }
 +}
+diff --git a/OpenUtauMobile/Utils/AutoTune/AutoTunePresets.cs b/OpenUtauMobile/Utils/AutoTune/AutoTunePresets.cs
+new file mode 100644
+index 0000000..c6c04a0
+--- /dev/null
++++ b/OpenUtauMobile/Utils/AutoTune/AutoTunePresets.cs
+@@ -0,0 +1,177 @@
++using System.Collections.Generic;
++
++namespace OpenUtauMobile.Utils.AutoTune
++{
++    /// <summary>
++    /// 一个预设只描述「它想改哪些参数」，没写的保持面板当前值，
++    /// 所以可以连续叠加多个预设（颤音 + 哭腔 + 电音）。
++    /// </summary>
++    public sealed class AutoTunePresetSpec
++    {
++        public string Name = string.Empty;
++        /// <summary>调音滑杆键 -> 值。</summary>
++        public Dictionary<string, double> Values = new();
++        /// <summary>表情缩写 -> 百分比（0~100，50 = 该表情默认值）。</summary>
++        public Dictionary<string, double> Expressions = new();
++        public bool? Vibrato;
++    }
++
++    /// <summary>内置预设。全部是「部分参数」，方便叠加。</summary>
++    public static class AutoTuneBuiltinPresets
++    {
++        public static readonly IReadOnlyList<AutoTunePresetSpec> All = Build();
++
++        private static List<AutoTunePresetSpec> Build()
++        {
++            var list = new List<AutoTunePresetSpec>();
++
++            list.Add(P("自然（推荐）", true,
++                new (string, int)[] {
++                    ("portamento", 80), ("lead", 0), ("scoop", 50), ("overshoot", 0), ("jitter", 6),
++                    ("vibLength", 35), ("vibPeriod", 175), ("vibDepth", 25), ("vibIn", 25), ("vibOut", 25),
++                    ("vibShift", 0), ("vibDrift", 0), ("vibVolLink", 0),
++                }));
++
++            list.Add(P("标准", true,
++                new (string, int)[] {
++                    ("portamento", 80), ("lead", 40), ("scoop", 40), ("overshoot", 10), ("jitter", 4),
++                    ("vibLength", 40), ("vibPeriod", 175), ("vibDepth", 30), ("vibIn", 20), ("vibOut", 20),
++                },
++                new (string, int)[] { ("dyn", 55), ("tenc", 55), ("vel", 55) }));
++
++            list.Add(P("强颤音", true,
++                new (string, int)[] {
++                    ("portamento", 70), ("lead", 30), ("scoop", 30), ("overshoot", 0), ("jitter", 3),
++                    ("vibLength", 55), ("vibPeriod", 190), ("vibDepth", 55), ("vibIn", 25), ("vibOut", 25),
++                },
++                new (string, int)[] { ("tenc", 60), ("dyn", 55) }));
++
++            list.Add(P("电音 Auto-Tune", true,
++                new (string, int)[] {
++                    ("portamento", 12), ("lead", 0), ("scoop", 0), ("overshoot", 0), ("jitter", 0),
++                    ("vibLength", 10), ("vibPeriod", 160), ("vibDepth", 8), ("vibIn", 50), ("vibOut", 50),
++                },
++                new (string, int)[] { ("dyn", 70), ("tenc", 65), ("brec", 25) }));
++
++            list.Add(P("古风柔滑", true,
++                new (string, int)[] {
++                    ("portamento", 150), ("lead", 80), ("scoop", 90), ("overshoot", 0), ("jitter", 8),
++                    ("vibLength", 60), ("vibPeriod", 210), ("vibDepth", 30), ("vibIn", 35), ("vibOut", 40),
++                },
++                new (string, int)[] { ("dyn", 45), ("brec", 45), ("genc", 55) }));
++
++            list.Add(P("朗读", false,
++                new (string, int)[] {
++                    ("portamento", 30), ("lead", 0), ("scoop", 20), ("overshoot", 0), ("jitter", 5),
++                },
++                new (string, int)[] { ("dyn", 60), ("vel", 70) }));
++
++            list.Add(P("明亮少女", true,
++                new (string, int)[] {
++                    ("portamento", 90), ("lead", 20), ("scoop", 60), ("overshoot", 10), ("jitter", 4),
++                    ("vibLength", 35), ("vibPeriod", 165), ("vibDepth", 28), ("vibIn", 25), ("vibOut", 25),
++                },
++                new (string, int)[] { ("genc", 70), ("dyn", 60) }));
++
++            list.Add(P("低沉大叔", true,
++                new (string, int)[] {
++                    ("portamento", 120), ("lead", 40), ("scoop", 80), ("overshoot", 5), ("jitter", 6),
++                    ("vibLength", 55), ("vibPeriod", 200), ("vibDepth", 32), ("vibIn", 30), ("vibOut", 35),
++                },
++                new (string, int)[] { ("genc", 25), ("dyn", 65), ("tenc", 45) }));
++
++            list.Add(P("气声耳语", true,
++                new (string, int)[] {
++                    ("portamento", 60), ("lead", 0), ("scoop", 30), ("overshoot", 0), ("jitter", 8),
++                    ("vibLength", 25), ("vibPeriod", 210), ("vibDepth", 12), ("vibIn", 40), ("vibOut", 45),
++                },
++                new (string, int)[] { ("brec", 85), ("dyn", 40) }));
++
++            list.Add(P("摇滚爆发", true,
++                new (string, int)[] {
++                    ("portamento", 70), ("lead", 25), ("scoop", 40), ("overshoot", 20), ("jitter", 9),
++                    ("vibLength", 60), ("vibPeriod", 150), ("vibDepth", 45), ("vibIn", 15), ("vibOut", 20),
++                },
++                new (string, int)[] { ("dyn", 85), ("tenc", 80) }));
++
++            list.Add(P("怒音", true,
++                new (string, int)[] {
++                    ("portamento", 50), ("lead", 10), ("scoop", 30), ("overshoot", 25), ("jitter", 12),
++                    ("vibLength", 45), ("vibPeriod", 165), ("vibDepth", 38), ("vibIn", 10), ("vibOut", 20),
++                },
++                new (string, int)[] { ("dyn", 90), ("tenc", 85), ("genc", 60), ("brec", 20) }));
++
++            list.Add(P("哭腔", true,
++                new (string, int)[] {
++                    ("portamento", 130), ("lead", 60), ("scoop", 90), ("overshoot", 0), ("jitter", 7),
++                    ("vibLength", 55), ("vibPeriod", 210), ("vibDepth", 40), ("vibIn", 35), ("vibOut", 45),
++                },
++                new (string, int)[] { ("dyn", 55), ("tenc", 40), ("brec", 55), ("genc", 45) }));
++
++            list.Add(P("温柔", true,
++                new (string, int)[] {
++                    ("portamento", 110), ("lead", 30), ("scoop", 60), ("overshoot", 0), ("jitter", 3),
++                    ("vibLength", 40), ("vibPeriod", 190), ("vibDepth", 18), ("vibIn", 35), ("vibOut", 40),
++                },
++                new (string, int)[] { ("dyn", 40), ("tenc", 35), ("brec", 40), ("genc", 45) }));
++
++            list.Add(P("低语旁白", false,
++                new (string, int)[] {
++                    ("portamento", 40), ("lead", 0), ("scoop", 15), ("overshoot", 0), ("jitter", 4),
++                },
++                new (string, int)[] { ("dyn", 30), ("brec", 70), ("vel", 40) }));
++
++            // 模仿真人：dyn 130 / voic 7 / norm 100 / brec -10 / genc -3 换算成面板百分比
++            list.Add(P("模仿真人", true,
++                new (string, int)[] {
++                    ("portamento", 90), ("lead", 20), ("scoop", 40), ("overshoot", 0), ("jitter", 5),
++                    ("vibLength", 30), ("vibPeriod", 180), ("vibDepth", 20), ("vibIn", 30), ("vibOut", 30),
++                },
++                new (string, int)[] { ("dyn", 100), ("voic", 53), ("norm", 64), ("brec", 45), ("genc", 48) }));
++
++            // 气声拉满、性别偏亮
++            list.Add(P("呼吸拉满", true,
++                new (string, int)[] {
++                    ("portamento", 100), ("lead", 10), ("scoop", 60), ("overshoot", 0), ("jitter", 4),
++                    ("vibLength", 30), ("vibPeriod", 200), ("vibDepth", 22), ("vibIn", 30), ("vibOut", 45),
++                },
++                new (string, int)[] { ("brec", 100), ("genc", 60) }));
++
++            list.Add(P("播报腔", false,
++                new (string, int)[] {
++                    ("portamento", 25), ("lead", 0), ("scoop", 10), ("overshoot", 0), ("jitter", 2),
++                },
++                new (string, int)[] { ("dyn", 60), ("tenc", 60), ("vel", 65) }));
++
++            list.Add(P("戏剧腔", true,
++                new (string, int)[] {
++                    ("portamento", 140), ("lead", 70), ("scoop", 80), ("overshoot", 10), ("jitter", 8),
++                    ("vibLength", 50), ("vibPeriod", 195), ("vibDepth", 35), ("vibIn", 30), ("vibOut", 40),
++                },
++                new (string, int)[] { ("dyn", 75), ("tenc", 80), ("genc", 70), ("brec", 30) }));
++
++            return list;
++        }
++
++        private static AutoTunePresetSpec P(
++            string name,
++            bool vibrato,
++            (string Key, int Value)[] values,
++            (string Key, int Value)[]? expressions = null)
++        {
++            var spec = new AutoTunePresetSpec { Name = name, Vibrato = vibrato };
++            foreach (var pair in values)
++            {
++                spec.Values[pair.Key] = pair.Value;
++            }
++            if (expressions != null)
++            {
++                foreach (var pair in expressions)
++                {
++                    spec.Expressions[pair.Key] = pair.Value;
++                }
++            }
++            return spec;
++        }
++    }
++}
+diff --git a/OpenUtauMobile/Utils/AutoTune/KanaLyrics.cs b/OpenUtauMobile/Utils/AutoTune/KanaLyrics.cs
+new file mode 100644
+index 0000000..2054483
+--- /dev/null
++++ b/OpenUtauMobile/Utils/AutoTune/KanaLyrics.cs
+@@ -0,0 +1,97 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using System.Text;
++using WanaKanaNet;
++
++namespace OpenUtauMobile.Utils.AutoTune
++{
++    /// <summary>
++    /// 把日文歌词切成「一个音一份」的罗马音，用来按顺序填到音符上。
++    /// 支持：假名（含拗音 きゃ / 促音 っ / 长音 ー）、已经是罗马音时按空格切。
++    /// </summary>
++    public static class KanaLyrics
++    {
++        private static readonly HashSet<char> SmallKana = new()
++        {
++            'ゃ', 'ゅ', 'ょ', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'ゎ', 'ゕ', 'ゖ',
++        };
++
++        public static List<string> ToRomajiTokens(string text)
++        {
++            var tokens = new List<string>();
++            if (string.IsNullOrWhiteSpace(text))
++            {
++                return tokens;
++            }
++            foreach (string raw in text.Split(new[] { ' ', '\t', '\r', '\n', '、', '，' },
++                         StringSplitOptions.RemoveEmptyEntries))
++            {
++                if (!ContainsKana(raw))
++                {
++                    // 已经是罗马音 / 拼音，按空格切，一个词一个音
++                    tokens.Add(raw);
++                    continue;
++                }
++                tokens.AddRange(SplitKanaWord(raw));
++            }
++            return tokens;
++        }
++
++        private static bool ContainsKana(string word)
++            => word.Any(c => (c >= '\u3041' && c <= '\u309F') || (c >= '\u30A1' && c <= '\u30FF'));
++
++        private static IEnumerable<string> SplitKanaWord(string word)
++        {
++            var units = new List<string>();
++            for (int i = 0; i < word.Length; i++)
++            {
++                char c = word[i];
++                if (i + 1 < word.Length && SmallKana.Contains(word[i + 1]))
++                {
++                    units.Add(new string(new[] { c, word[i + 1] }));
++                    i++;
++                }
++                else
++                {
++                    units.Add(c.ToString());
++                }
++            }
++
++            bool geminate = false;
++            foreach (string unit in units)
++            {
++                if (unit == "っ" || unit == "ッ")
++                {
++                    geminate = true;
++                    continue;
++                }
++                if (unit == "ー")
++                {
++                    yield return "-";
++                    continue;
++                }
++                string romaji = WanaKana.ToRomaji(unit).Trim().ToLowerInvariant();
++                if (string.IsNullOrEmpty(romaji))
++                {
++                    if (!char.IsWhiteSpace(unit[0]))
++                    {
++                        yield return unit;
++                    }
++                    continue;
++                }
++                if (geminate && romaji.Length > 0 && IsConsonant(romaji[0]))
++                {
++                    romaji = romaji[0] + romaji;
++                }
++                geminate = false;
++                yield return romaji;
++            }
++        }
++
++        private static bool IsConsonant(char c) => "bcdfghjklmnpqrstvwxyz".IndexOf(c) >= 0;
++
++        /// <summary>给界面用：把结果显示成一串。</summary>
++        public static string Preview(string text) => string.Join(" ", ToRomajiTokens(text));
++    }
++}
+diff --git a/OpenUtauMobile/Utils/Separation/SourceSeparator.cs b/OpenUtauMobile/Utils/Separation/SourceSeparator.cs
+new file mode 100644
+index 0000000..a6b82cb
+--- /dev/null
++++ b/OpenUtauMobile/Utils/Separation/SourceSeparator.cs
+@@ -0,0 +1,544 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using Microsoft.ML.OnnxRuntime;
++using Microsoft.ML.OnnxRuntime.Tensors;
++using OpenUtau.Core;
++using OpenUtau.Core.Format;
++using OpenUtau.Core.Util;
++
++namespace OpenUtauMobile.Utils.Separation
++{
++    public enum SeparationKind
++    {
++        Spleeter,
++        Uvr,
++    }
++
++    public sealed class SeparationResult
++    {
++        public string VocalsPath = string.Empty;
++        public string AccompanimentPath = string.Empty;
++    }
++
++    /// <summary>
++    /// 人声 / 伴奏分离。
++    /// 模型走 .oudep 依赖包：Dependencies/spleeter/（vocals.fp16.onnx + accompaniment.fp16.onnx）
++    /// 或 Dependencies/uvr/（UVR_MDXNET_*.onnx）。
++    /// 算法与 sherpa-onnx 一致：44.1k 立体声 -> STFT(4096/1024, hann) -> 模型 -> iSTFT。
++    /// 长音频按模型要求的帧数分块，块之间 3 帧交叉淡化，内存占用不随歌曲长度增长。
++    /// </summary>
++    public static class SourceSeparator
++    {
++        public const int SampleRate = 44100;
++        private const int NFft = 4096;
++        private const int Hop = 1024;
++
++        public static string DirectoryFor(SeparationKind kind)
++            => Path.Combine(PathManager.Inst.DependencyPath,
++                kind == SeparationKind.Spleeter ? "spleeter" : "uvr");
++
++        public static bool IsInstalled(SeparationKind kind)
++        {
++            try
++            {
++                string dir = DirectoryFor(kind);
++                if (kind == SeparationKind.Spleeter)
++                {
++                    return File.Exists(Path.Combine(dir, "vocals.fp16.onnx"))
++                        && File.Exists(Path.Combine(dir, "accompaniment.fp16.onnx"));
++                }
++                return Directory.Exists(dir)
++                    && Directory.EnumerateFiles(dir, "*MDX*.onnx").GetEnumerator().MoveNext();
++            }
++            catch (Exception)
++            {
++                return false;
++            }
++        }
++
++        public static SeparationResult Separate(
++            string inputPath,
++            string outputDirectory,
++            SeparationKind kind,
++            Action<double, string> progress)
++        {
++            var (left, right) = ReadStereo(inputPath);
++            int frames = left.Length;
++            if (frames == 0)
++            {
++                throw new InvalidOperationException("音频是空的");
++            }
++            Directory.CreateDirectory(outputDirectory);
++            string baseName = Path.GetFileNameWithoutExtension(inputPath);
++
++            var result = new SeparationResult
++            {
++                VocalsPath = Path.Combine(outputDirectory, baseName + "_人声.wav"),
++                AccompanimentPath = Path.Combine(outputDirectory, baseName + "_伴奏.wav"),
++            };
++
++            using var vocalsWriter = new WavWriter(result.VocalsPath, SampleRate, 2);
++            using var accWriter = new WavWriter(result.AccompanimentPath, SampleRate, 2);
++
++            if (kind == SeparationKind.Spleeter)
++            {
++                SeparateSpleeter(left, right, vocalsWriter, accWriter, progress);
++            }
++            else
++            {
++                SeparateUvr(left, right, vocalsWriter, accWriter, progress);
++            }
++            return result;
++        }
++
++        private static void SeparateSpleeter(
++            float[] left, float[] right, WavWriter vocals, WavWriter acc, Action<double, string> progress)
++        {
++            string dir = DirectoryFor(SeparationKind.Spleeter);
++            using var vocalsSession = new InferenceSession(Path.Combine(dir, "vocals.fp16.onnx"));
++            using var accSession = new InferenceSession(Path.Combine(dir, "accompaniment.fp16.onnx"));
++
++            var window = Hann(NFft);
++            const int framesPerBlock = 512;
++            int blockSamples = framesPerBlock * Hop;
++            int span = (framesPerBlock - 1) * Hop + NFft;
++
++            var blendV = new float[span];
++            var blendA = new float[span];
++            bool hasBlend = false;
++
++            for (int start = 0; start < left.Length; start += blockSamples)
++            {
++                var segL = Slice(left, start, span);
++                var segR = Slice(right, start, span);
++                var specL = Stft(segL, window, framesPerBlock);
++                var specR = Stft(segR, window, framesPerBlock);
++
++                var input = new DenseTensor<float>(new[] { 2, 1, framesPerBlock, 1024 });
++                for (int t = 0; t < framesPerBlock; t++)
++                {
++                    for (int f = 0; f < 1024; f++)
++                    {
++                        input[0, 0, t, f] = specL.Mag[t][f];
++                        input[1, 0, t, f] = specR.Mag[t][f];
++                    }
++                }
++
++                var inputs = new[] { NamedOnnxValue.CreateFromTensor("x", input) };
++                using var vOut = vocalsSession.Run(inputs);
++                using var aOut = accSession.Run(inputs);
++                var vs = vOut.First().AsTensor<float>();
++                var as_ = aOut.First().AsTensor<float>();
++
++                var vocL = Clone(specL);
++                var vocR = Clone(specR);
++                var accL = Clone(specL);
++                var accR = Clone(specR);
++
++                for (int t = 0; t < framesPerBlock; t++)
++                {
++                    for (int f = 0; f < 1024; f++)
++                    {
++                        float v = vs[0, 0, t, f];
++                        float a = as_[0, 0, t, f];
++                        float vv = v * v;
++                        float aa = a * a;
++                        float denom = vv + aa + 1e-10f;
++                        float mv = (vv + 5e-11f) / denom;
++                        float ma = (aa + 5e-11f) / denom;
++                        ApplyMask(vocL, t, f, mv);
++                        ApplyMask(vocR, t, f, mv);
++                        ApplyMask(accL, t, f, ma);
++                        ApplyMask(accR, t, f, ma);
++                    }
++                }
++
++                var vL = Istft(vocL, window, framesPerBlock, span);
++                var vR = Istft(vocR, window, framesPerBlock, span);
++                var aL = Istft(accL, window, framesPerBlock, span);
++                var aR = Istft(accR, window, framesPerBlock, span);
++
++                Blend(vL, vR, aL, aR, blendV, blendA, ref hasBlend,
++                    span, blockSamples, Math.Min(blockSamples, left.Length - start), vocals, acc);
++
++                progress?.Invoke(
++                    Math.Min(1.0, (double)Math.Min(start + blockSamples, left.Length) / left.Length),
++                    $"分离中 {Math.Min(100, (start + blockSamples) * 100 / Math.Max(1, left.Length))}%");
++            }
++        }
++
++        private static void SeparateUvr(
++            float[] left, float[] right, WavWriter vocals, WavWriter acc, Action<double, string> progress)
++        {
++            string dir = DirectoryFor(SeparationKind.Uvr);
++            string modelPath = string.Empty;
++            foreach (string file in Directory.EnumerateFiles(dir, "*.onnx"))
++            {
++                modelPath = file;
++                break;
++            }
++            if (string.IsNullOrEmpty(modelPath))
++            {
++                throw new FileNotFoundException("没有找到 UVR 模型");
++            }
++            using var session = new InferenceSession(modelPath);
++            var window = Hann(NFft);
++
++            const int dimT = 256;
++            const int dimF = 2048;
++            int blockSamples = dimT * Hop;
++            int span = (dimT - 1) * Hop + NFft;
++
++            float[] blendV = new float[span];
++            float[] blendA = new float[span];
++            bool hasBlend = false;
++            int total = 0;
++
++            for (int start = 0; start < left.Length; start += blockSamples)
++            {
++                var segL = Slice(left, start, span);
++                var segR = Slice(right, start, span);
++                var specL = Stft(segL, window, dimT);
++                var specR = Stft(segR, window, dimT);
++
++                var input = new DenseTensor<float>(new[] { 1, 4, dimF, dimT });
++                for (int k = 0; k < dimT; k++)
++                {
++                    for (int j = 0; j < dimF; j++)
++                    {
++                        input[0, 0, j, k] = specL.Re[k][j];
++                        input[0, 1, j, k] = specL.Im[k][j];
++                        input[0, 2, j, k] = specR.Re[k][j];
++                        input[0, 3, j, k] = specR.Im[k][j];
++                    }
++                }
++
++                using var output = session.Run(new[] { NamedOnnxValue.CreateFromTensor("input", input) });
++                var spec = output.First().AsTensor<float>();
++
++                var vL = new Spectrogram(dimT, NFft);
++                var vR = new Spectrogram(dimT, NFft);
++                for (int k = 0; k < dimT; k++)
++                {
++                    for (int j = 0; j < dimF; j++)
++                    {
++                        vL.Re[k][j] = spec[0, 0, j, k];
++                        vL.Im[k][j] = spec[0, 1, j, k];
++                        vR.Re[k][j] = spec[0, 2, j, k];
++                        vR.Im[k][j] = spec[0, 3, j, k];
++                    }
++                }
++
++                var vocalsL = Istft(vL, window, dimT, span);
++                var vocalsR = Istft(vR, window, dimT, span);
++                var accL = new float[span];
++                var accR = new float[span];
++                for (int i = 0; i < span; i++)
++                {
++                    accL[i] = segL[i] - vocalsL[i];
++                    accR[i] = segR[i] - vocalsR[i];
++                }
++
++                Blend(vocalsL, vocalsR, accL, accR, blendV, blendA, ref hasBlend,
++                    span, blockSamples, Math.Min(blockSamples, left.Length - start), vocals, acc);
++                total = Math.Min(start + blockSamples, left.Length);
++                progress?.Invoke(Math.Min(1.0, (double)total / left.Length), $"分离中 {total * 100 / Math.Max(1, left.Length)}%");
++            }
++        }
++
++        private static void Blend(
++            float[] vL, float[] vR, float[] aL, float[] aR,
++            float[] blendV, float[] blendA, ref bool hasBlend,
++            int span, int blockSamples, int validSamples, WavWriter vocals, WavWriter acc)
++        {
++            int overlap = span - blockSamples;
++            if (hasBlend)
++            {
++                for (int i = 0; i < overlap && i < validSamples; i++)
++                {
++                    float w = (float)i / overlap;
++                    vL[i] = blendV[i] * (1 - w) + vL[i] * w;
++                    aL[i] = blendA[i] * (1 - w) + aL[i] * w;
++                }
++            }
++            vocals.Write(vL, vR, validSamples);
++            acc.Write(aL, aR, validSamples);
++            for (int i = 0; i < overlap; i++)
++            {
++                blendV[i] = blockSamples + i < span ? vL[blockSamples + i] : 0f;
++                blendA[i] = blockSamples + i < span ? aL[blockSamples + i] : 0f;
++            }
++            hasBlend = true;
++        }
++
++        private static void ApplyMask(Spectrogram spec, int t, int f, float mask)
++        {
++            spec.Re[t][f] *= mask;
++            spec.Im[t][f] *= mask;
++        }
++
++        private static (float[] left, float[] right) ReadStereo(string path)
++        {
++            using var stream = Wave.OpenFile(path);
++            int channels = stream.WaveFormat.Channels;
++            float[] data = Wave.GetStereoSamples(stream);
++            if (data.Length == 0)
++            {
++                return (Array.Empty<float>(), Array.Empty<float>());
++            }
++            if (channels <= 1)
++            {
++                return (data, (float[])data.Clone());
++            }
++            int frames = data.Length / 2;
++            var left = new float[frames];
++            var right = new float[frames];
++            for (int i = 0; i < frames; i++)
++            {
++                left[i] = data[i * 2];
++                right[i] = data[i * 2 + 1];
++            }
++            return (left, right);
++        }
++
++        private static float[] Slice(float[] source, int start, int length)
++        {
++            var result = new float[length];
++            int copy = Math.Min(length, Math.Max(0, source.Length - start));
++            if (copy > 0)
++            {
++                Array.Copy(source, start, result, 0, copy);
++            }
++            return result;
++        }
++
++        private static float[] Hann(int n)
++        {
++            var w = new float[n];
++            for (int i = 0; i < n; i++)
++            {
++                w[i] = (float)(0.5 - 0.5 * Math.Cos(2.0 * Math.PI * i / n));
++            }
++            return w;
++        }
++
++        private sealed class Spectrogram
++        {
++            public float[][] Re;
++            public float[][] Im;
++            public float[][] Mag;
++
++            public Spectrogram(int frames, int n)
++            {
++                Re = new float[frames][];
++                Im = new float[frames][];
++                Mag = new float[frames][];
++                for (int i = 0; i < frames; i++)
++                {
++                    Re[i] = new float[n / 2 + 1];
++                    Im[i] = new float[n / 2 + 1];
++                    Mag[i] = new float[n / 2 + 1];
++                }
++            }
++        }
++
++        private static Spectrogram Clone(Spectrogram source)
++        {
++            int frames = source.Re.Length;
++            int bins = source.Re[0].Length;
++            var copy = new Spectrogram(frames, NFft);
++            for (int i = 0; i < frames; i++)
++            {
++                Array.Copy(source.Re[i], copy.Re[i], bins);
++                Array.Copy(source.Im[i], copy.Im[i], bins);
++            }
++            return copy;
++        }
++
++        private static Spectrogram Stft(float[] samples, float[] window, int frames)
++        {
++            int bins = NFft / 2 + 1;
++            var spec = new Spectrogram(frames, NFft);
++            var re = new float[NFft];
++            var im = new float[NFft];
++            for (int t = 0; t < frames; t++)
++            {
++                int offset = t * Hop;
++                Array.Clear(re, 0, NFft);
++                Array.Clear(im, 0, NFft);
++                for (int i = 0; i < NFft; i++)
++                {
++                    int idx = offset + i;
++                    re[i] = idx < samples.Length ? samples[idx] * window[i] : 0f;
++                }
++                Fft(re, im, false);
++                for (int f = 0; f < bins; f++)
++                {
++                    spec.Re[t][f] = re[f];
++                    spec.Im[t][f] = im[f];
++                    spec.Mag[t][f] = (float)Math.Sqrt(re[f] * re[f] + im[f] * im[f] + 1e-12);
++                }
++            }
++            return spec;
++        }
++
++        private static float[] Istft(Spectrogram spec, float[] window, int frames, int length)
++        {
++            var output = new float[length];
++            var wsum = new float[length];
++            var re = new float[NFft];
++            var im = new float[NFft];
++            for (int t = 0; t < frames; t++)
++            {
++                Array.Clear(re, 0, NFft);
++                Array.Clear(im, 0, NFft);
++                for (int f = 0; f < NFft / 2 + 1; f++)
++                {
++                    re[f] = spec.Re[t][f];
++                    im[f] = spec.Im[t][f];
++                }
++                for (int f = NFft / 2 + 1; f < NFft; f++)
++                {
++                    re[f] = spec.Re[t][NFft - f];
++                    im[f] = -spec.Im[t][NFft - f];
++                }
++                Fft(re, im, true);
++                int offset = t * Hop;
++                for (int i = 0; i < NFft; i++)
++                {
++                    int idx = offset + i;
++                    if (idx >= length)
++                    {
++                        break;
++                    }
++                    float v = re[i] * window[i];
++                    output[idx] += v;
++                    wsum[idx] += window[i] * window[i];
++                }
++            }
++            for (int i = 0; i < length; i++)
++            {
++                if (wsum[i] > 1e-6f)
++                {
++                    output[i] /= wsum[i];
++                }
++            }
++            return output;
++        }
++
++        private static void Fft(float[] re, float[] im, bool inverse)
++        {
++            int n = re.Length;
++            for (int i = 1, j = 0; i < n; i++)
++            {
++                int bit = n >> 1;
++                for (; (j & bit) != 0; bit >>= 1)
++                {
++                    j ^= bit;
++                }
++                j ^= bit;
++                if (i < j)
++                {
++                    (re[i], re[j]) = (re[j], re[i]);
++                    (im[i], im[j]) = (im[j], im[i]);
++                }
++            }
++            for (int len = 2; len <= n; len <<= 1)
++            {
++                double angle = 2 * Math.PI / len * (inverse ? 1 : -1);
++                float wr = (float)Math.Cos(angle);
++                float wi = (float)Math.Sin(angle);
++                for (int i = 0; i < n; i += len)
++                {
++                    float cr = 1f, ci = 0f;
++                    for (int k = 0; k < len / 2; k++)
++                    {
++                        int a = i + k;
++                        int b = a + len / 2;
++                        float tr = re[b] * cr - im[b] * ci;
++                        float ti = re[b] * ci + im[b] * cr;
++                        re[b] = re[a] - tr;
++                        im[b] = im[a] - ti;
++                        re[a] += tr;
++                        im[a] += ti;
++                        float nr = cr * wr - ci * wi;
++                        ci = cr * wi + ci * wr;
++                        cr = nr;
++                    }
++                }
++            }
++            if (inverse)
++            {
++                for (int i = 0; i < n; i++)
++                {
++                    re[i] /= n;
++                    im[i] /= n;
++                }
++            }
++        }
++
++        /// <summary>写 16bit 立体声 wav，长度在关闭时回填。</summary>
++        private sealed class WavWriter : IDisposable
++        {
++            private readonly FileStream _stream;
++            private readonly byte[] _buffer = new byte[4];
++            private readonly short _channels;
++
++            public WavWriter(string path, int sampleRate, short channels)
++            {
++                _channels = channels;
++                _stream = new FileStream(path, FileMode.Create, FileAccess.Write);
++                var header = new byte[44];
++                System.Text.Encoding.ASCII.GetBytes("RIFF").CopyTo(header, 0);
++                BitConverter.GetBytes(0).CopyTo(header, 4);
++                System.Text.Encoding.ASCII.GetBytes("WAVEfmt ").CopyTo(header, 8);
++                BitConverter.GetBytes(16).CopyTo(header, 16);
++                BitConverter.GetBytes((short)1).CopyTo(header, 20);
++                BitConverter.GetBytes(channels).CopyTo(header, 22);
++                BitConverter.GetBytes(sampleRate).CopyTo(header, 24);
++                BitConverter.GetBytes(sampleRate * channels * 2).CopyTo(header, 28);
++                BitConverter.GetBytes((short)(channels * 2)).CopyTo(header, 32);
++                BitConverter.GetBytes((short)16).CopyTo(header, 34);
++                System.Text.Encoding.ASCII.GetBytes("data").CopyTo(header, 36);
++                BitConverter.GetBytes(0).CopyTo(header, 40);
++                _stream.Write(header, 0, 44);
++            }
++
++            public void Write(float[] left, float[] right, int count)
++            {
++                _buffer[0] = 0;
++                _buffer[1] = 0;
++                _buffer[2] = 0;
++                _buffer[3] = 0;
++                var bytes = new byte[count * 4];
++                for (int i = 0; i < count; i++)
++                {
++                    short l = ToPcm(left[i]);
++                    short r = ToPcm(right[i]);
++                    bytes[i * 4] = (byte)(l & 0xFF);
++                    bytes[i * 4 + 1] = (byte)(l >> 8);
++                    bytes[i * 4 + 2] = (byte)(r & 0xFF);
++                    bytes[i * 4 + 3] = (byte)(r >> 8);
++                }
++                _stream.Write(bytes, 0, bytes.Length);
++            }
++
++            private static short ToPcm(float v)
++            {
++                float x = Math.Clamp(v, -1f, 1f);
++                return (short)Math.Round(x * 32767f);
++            }
++
++            public void Dispose()
++            {
++                long length = _stream.Length;
++                _stream.Seek(4, SeekOrigin.Begin);
++                _stream.Write(BitConverter.GetBytes((int)(length - 8)), 0, 4);
++                _stream.Seek(40, SeekOrigin.Begin);
++                _stream.Write(BitConverter.GetBytes((int)(length - 44)), 0, 4);
++                _stream.Dispose();
++            }
++        }
++    }
++}
 diff --git a/OpenUtauMobile/Views/AutoTunePage.cs b/OpenUtauMobile/Views/AutoTunePage.cs
 new file mode 100644
-index 0000000..d0f83f5
+index 0000000..b5e5109
 --- /dev/null
 +++ b/OpenUtauMobile/Views/AutoTunePage.cs
-@@ -0,0 +1,1030 @@
+@@ -0,0 +1,1003 @@
 +using CommunityToolkit.Maui.Alerts;
 +using CommunityToolkit.Maui.Core;
 +using OpenUtau.Core;
@@ -783,11 +1662,13 @@ index 0000000..d0f83f5
 +    private Picker _presetPicker = null!;
 +    private Switch _vibratoSwitch = null!;
 +    private Switch _expressionSwitch = null!;
++    private Switch _pitchSwitch = null!;
 +    private Switch _logSwitch = null!;
 +    private Label _summaryLabel = null!;
 +    private Button _applyButton = null!;
 +    private readonly Dictionary<string, double> _defaults = new();
 +    private List<AutoTunePreset> _customPresets = new();
++    private List<AutoTunePresetSpec> _presets = new();
 +    private List<string> _presetNames = new();
 +    private readonly List<UExpressionDescriptor> _expressionDescriptors = new();
 +    private int _lastPresetIndex = -1;
@@ -851,6 +1732,7 @@ index 0000000..d0f83f5
 +            .ThenBy(d => d.abbr, StringComparer.OrdinalIgnoreCase)
 +            .ToList();
 +        _customPresets = LoadCustomPresets();
++        _presets = AllPresets();
 +        _presetNames = BuildPresetNames();
 +
 +        var root = new Grid
@@ -977,28 +1859,34 @@ index 0000000..d0f83f5
 +            }
 +            ApplyPreset(index);
 +        };
++        var stackButton = new Button
++        {
++            Text = "叠加",
++            FontSize = 13,
++            Padding = new Thickness(14, 4),
++            Margin = new Thickness(8, 0, 0, 0),
++            VerticalOptions = LayoutOptions.Center,
++        };
++        stackButton.Clicked += OnStackClicked;
 +        var presetRow = new Grid
 +        {
 +            ColumnDefinitions =
 +            {
 +                new ColumnDefinition(GridLength.Star),
 +                new ColumnDefinition(GridLength.Auto),
++                new ColumnDefinition(GridLength.Auto),
 +            },
 +        };
 +        presetRow.Children.Add(_presetPicker);
++        presetRow.Children.Add(stackButton);
 +        presetRow.Children.Add(resetButton);
-+        Grid.SetColumn(resetButton, 1);
++        Grid.SetColumn(stackButton, 1);
++        Grid.SetColumn(resetButton, 2);
 +        stack.Children.Add(presetRow);
-+        stack.Children.Add(new Label
-+        {
-+            FontSize = 11,
-+            TextColor = Colors.Gray,
-+            Text = _customPresets.Count > 0
-+                ? $"另有 {_customPresets.Count} 个来自 .oudep 预设包"
-+                : "想加自己的预设：歌手管理页右上角 → 依赖管理 → 安装 .oudep 包",
-+        });
 +
 +        stack.Children.Add(SectionTitle("滑音 / 起音"));
++        _pitchSwitch = new Switch { IsToggled = true, HorizontalOptions = LayoutOptions.Start };
++        stack.Children.Add(SwitchRow("写入音高", _pitchSwitch, "关掉就只写颤音和表情"));
 +        AddSlider(stack, "portamento", "滑音长度", 0, 300, 80, "ms");
 +        AddSlider(stack, "lead", "滑音提前量", 0, 150, 0, "ms");
 +        AddSlider(stack, "scoop", "起音下探", 0, 300, 50, "音分");
@@ -1042,6 +1930,23 @@ index 0000000..d0f83f5
 +        _logSwitch = new Switch { IsToggled = ReadLogPreference(), HorizontalOptions = LayoutOptions.Start };
 +        _logSwitch.Toggled += (s, e) => SaveLogPreference(_logSwitch.IsToggled);
 +        stack.Children.Add(SwitchRow("记录调试日志", _logSwitch, "写到 Download/DSH-Go/autotune-log.txt，仅排查问题时开"));
++
++        var lyricButton = new Button
++        {
++            Text = "按顺序填歌词（日文自动转罗马音）",
++            FontSize = 13,
++            Margin = new Thickness(0, 8, 0, 0),
++        };
++        lyricButton.Clicked += async (s, e) =>
++        {
++            var notes = Notes();
++            if (notes.Count == 0)
++            {
++                return;
++            }
++            await Navigation.PushModalAsync(new LyricFillPage(_part, notes));
++        };
++        stack.Children.Add(lyricButton);
 +
 +        stack.Children.Add(new Label
 +        {
@@ -1201,106 +2106,59 @@ index 0000000..d0f83f5
 +
 +    #region 预设
 +
++    private List<AutoTunePresetSpec> AllPresets()
++    {
++        var list = new List<AutoTunePresetSpec>(AutoTuneBuiltinPresets.All);
++        foreach (var custom in _customPresets)
++        {
++            var spec = new AutoTunePresetSpec { Name = custom.Name, Vibrato = custom.Vibrato };
++            foreach (var pair in custom.Values)
++            {
++                spec.Values[pair.Key] = pair.Value;
++            }
++            foreach (var pair in custom.ExpressionValues)
++            {
++                spec.Expressions[pair.Key] = pair.Value;
++            }
++            list.Add(spec);
++        }
++        return list;
++    }
++
 +    private void ApplyPreset(int index)
 +    {
-+        _lastPresetIndex = index;
-+        if (index >= PresetNames.Length)
++        if (index < 0 || index >= _presets.Count)
 +        {
-+            int customIndex = index - PresetNames.Length;
-+            if (customIndex >= 0 && customIndex < _customPresets.Count)
-+            {
-+                ApplyCustomPreset(_customPresets[customIndex]);
-+            }
 +            return;
 +        }
++        _lastPresetIndex = index;
++        ApplySpec(_presets[index]);
++    }
++
++    /// <summary>叠加应用：只改预设里写到的参数，其余保持当前值。</summary>
++    private void ApplySpec(AutoTunePresetSpec spec)
++    {
 +        _syncing = true;
 +        try
 +        {
-+            ResetExpressions();
-+            switch (index)
++            foreach (var pair in spec.Values)
 +            {
-+                case 1: // 标准：接近桌面版默认 Portamento/Vibrato 预设
-+                    SetValues(("portamento", 80), ("lead", 40), ("scoop", 40), ("overshoot", 10), ("jitter", 4),
-+                        ("vibLength", 40), ("vibPeriod", 175), ("vibDepth", 30), ("vibIn", 20), ("vibOut", 20));
-+                    SetVibrato(true);
-+                    SetExpressions(("dyn", 55), ("tenc", 55), ("vel", 55));
-+                    break;
-+                case 2: // 强颤音
-+                    SetValues(("portamento", 70), ("lead", 30), ("scoop", 30), ("overshoot", 0), ("jitter", 3),
-+                        ("vibLength", 55), ("vibPeriod", 190), ("vibDepth", 55), ("vibIn", 25), ("vibOut", 25));
-+                    SetVibrato(true);
-+                    SetExpressions(("tenc", 60), ("dyn", 55));
-+                    break;
-+                case 3: // 电音：几乎不滑音、不颤音，音头干净
-+                    SetValues(("portamento", 12), ("lead", 0), ("scoop", 0), ("overshoot", 0), ("jitter", 0),
-+                        ("vibLength", 10), ("vibPeriod", 160), ("vibDepth", 8), ("vibIn", 50), ("vibOut", 50));
-+                    SetVibrato(true);
-+                    SetExpressions(("dyn", 70), ("tenc", 65), ("brec", 25));
-+                    break;
-+                case 4: // 古风柔滑：长滑音 + 慢颤音
-+                    SetValues(("portamento", 150), ("lead", 80), ("scoop", 90), ("overshoot", 0), ("jitter", 8),
-+                        ("vibLength", 60), ("vibPeriod", 210), ("vibDepth", 30), ("vibIn", 35), ("vibOut", 40));
-+                    SetVibrato(true);
-+                    SetExpressions(("dyn", 45), ("brec", 45), ("genc", 55));
-+                    break;
-+                case 5: // 朗读：轻滑音，不颤
-+                    SetValues(("portamento", 30), ("lead", 0), ("scoop", 20), ("overshoot", 0), ("jitter", 5));
-+                    SetVibrato(false);
-+                    SetExpressions(("dyn", 60), ("vel", 70));
-+                    break;
-+                case 6: // 明亮少女
-+                    SetValues(("portamento", 90), ("lead", 20), ("scoop", 60), ("overshoot", 10), ("jitter", 4),
-+                        ("vibLength", 35), ("vibPeriod", 165), ("vibDepth", 28), ("vibIn", 25), ("vibOut", 25));
-+                    SetVibrato(true);
-+                    SetExpressions(("genc", 70), ("dyn", 60));
-+                    break;
-+                case 7: // 低沉大叔
-+                    SetValues(("portamento", 120), ("lead", 40), ("scoop", 80), ("overshoot", 5), ("jitter", 6),
-+                        ("vibLength", 55), ("vibPeriod", 200), ("vibDepth", 32), ("vibIn", 30), ("vibOut", 35));
-+                    SetVibrato(true);
-+                    SetExpressions(("genc", 25), ("dyn", 65), ("tenc", 45));
-+                    break;
-+                case 8: // 气声耳语
-+                    SetValues(("portamento", 60), ("lead", 0), ("scoop", 30), ("overshoot", 0), ("jitter", 8),
-+                        ("vibLength", 25), ("vibPeriod", 210), ("vibDepth", 12), ("vibIn", 40), ("vibOut", 45));
-+                    SetVibrato(true);
-+                    SetExpressions(("brec", 85), ("dyn", 40));
-+                    break;
-+                case 9: // 摇滚爆发
-+                    SetValues(("portamento", 70), ("lead", 25), ("scoop", 40), ("overshoot", 20), ("jitter", 9),
-+                        ("vibLength", 60), ("vibPeriod", 150), ("vibDepth", 45), ("vibIn", 15), ("vibOut", 20));
-+                    SetVibrato(true);
-+                    SetExpressions(("dyn", 85), ("tenc", 80));
-+                    break;
-+                case 10: // 怒音
-+                    SetValues(("portamento", 50), ("lead", 10), ("scoop", 30), ("overshoot", 25), ("jitter", 12),
-+                        ("vibLength", 45), ("vibPeriod", 165), ("vibDepth", 38), ("vibIn", 10), ("vibOut", 20));
-+                    SetVibrato(true);
-+                    SetExpressions(("dyn", 90), ("tenc", 85), ("genc", 60), ("brec", 20));
-+                    break;
-+                case 11: // 哭腔
-+                    SetValues(("portamento", 130), ("lead", 60), ("scoop", 90), ("overshoot", 0), ("jitter", 7),
-+                        ("vibLength", 55), ("vibPeriod", 210), ("vibDepth", 40), ("vibIn", 35), ("vibOut", 45));
-+                    SetVibrato(true);
-+                    SetExpressions(("dyn", 55), ("tenc", 40), ("brec", 55), ("genc", 45));
-+                    break;
-+                case 12: // 温柔
-+                    SetValues(("portamento", 110), ("lead", 30), ("scoop", 60), ("overshoot", 0), ("jitter", 3),
-+                        ("vibLength", 40), ("vibPeriod", 190), ("vibDepth", 18), ("vibIn", 35), ("vibOut", 40));
-+                    SetVibrato(true);
-+                    SetExpressions(("dyn", 40), ("tenc", 35), ("brec", 40), ("genc", 45));
-+                    break;
-+                case 13: // 低语旁白
-+                    SetValues(("portamento", 40), ("lead", 0), ("scoop", 15), ("overshoot", 0), ("jitter", 4));
-+                    SetVibrato(false);
-+                    SetExpressions(("dyn", 30), ("brec", 70), ("vel", 40));
-+                    break;
-+                default: // 自然
-+                    SetValues(("portamento", 80), ("lead", 0), ("scoop", 50), ("overshoot", 0), ("jitter", 6),
-+                        ("vibLength", 35), ("vibPeriod", 175), ("vibDepth", 25), ("vibIn", 25), ("vibOut", 25),
-+                        ("vibShift", 0), ("vibDrift", 0), ("vibVolLink", 0));
-+                    SetVibrato(true);
-+                    break;
++                SetValues((pair.Key, pair.Value));
++            }
++            if (spec.Vibrato.HasValue)
++            {
++                SetVibrato(spec.Vibrato.Value);
++            }
++            if (spec.Expressions.Count > 0)
++            {
++                foreach (var pair in spec.Expressions)
++                {
++                    SetExpressions((pair.Key, pair.Value));
++                }
++                if (_expressionSwitch != null)
++                {
++                    _expressionSwitch.IsToggled = true;
++                }
 +            }
 +        }
 +        finally
@@ -1309,48 +2167,63 @@ index 0000000..d0f83f5
 +        }
 +    }
 +
-+    /// <summary>
-+    /// 应用 .oudep 预设包里的预设：预设没写的参数回落到面板默认值，
-+    /// 超范围的值按滑杆上下限裁剪。
-+    /// </summary>
-+    private void ApplyCustomPreset(AutoTunePreset preset)
++    private async void OnStackClicked(object? sender, EventArgs e)
++    {
++        var completion = new TaskCompletionSource<IReadOnlyList<int>?>();
++        var page = new PresetStackPage(_presetNames, picked => completion.TrySetResult(picked));
++        await Navigation.PushModalAsync(page);
++        var picked = await completion.Task;
++        if (picked == null)
++        {
++            return;
++        }
++        foreach (int index in picked)
++        {
++            if (index >= 0 && index < _presets.Count)
++            {
++                ApplySpec(_presets[index]);
++            }
++        }
++        RefreshSummary();
++    }
++
++    /// <summary>把所有滑杆和开关恢复默认（不动工程里的数据）。</summary>
++    private void ResetPanelCore()
++    {
++        foreach (var key in _values.Keys.ToList())
++        {
++            SetValues((key, _defaults[key]));
++        }
++        SetVibrato(true);
++        if (_expressionSwitch != null)
++        {
++            _expressionSwitch.IsToggled = false;
++        }
++        if (_pitchSwitch != null)
++        {
++            _pitchSwitch.IsToggled = true;
++        }
++    }
++
++    /// <summary>重置按钮：面板全部恢复默认，并记住这个状态。</summary>
++    private void ResetAll()
 +    {
 +        _syncing = true;
 +        try
 +        {
-+            foreach (var key in _values.Keys.ToList())
++            ResetPanelCore();
++            if (_presetPicker != null)
 +            {
-+                double value = preset.Values.TryGetValue(key, out double custom) ? custom : _defaults[key];
-+                if (_sliders.TryGetValue(key, out var slider))
-+                {
-+                    value = Math.Clamp(value, slider.Minimum, slider.Maximum);
-+                    slider.Value = value;
-+                }
-+                _values[key] = value;
-+                if (_valueLabels.TryGetValue(key, out var label))
-+                {
-+                    label.Text = Format(value, _units[key], _decimals[key]);
-+                }
++                _presetPicker.SelectedIndex = 0;
 +            }
-+            if (preset.ExpressionValues.Count > 0)
-+            {
-+                SetExpressions(preset.ExpressionValues.Select(kv => (kv.Key, kv.Value)).ToArray());
-+                // 预设带表情就自动打开总开关，避免「选了预设但表情没写」。
-+                if (_expressionSwitch != null)
-+                {
-+                    _expressionSwitch.IsToggled = true;
-+                }
-+            }
-+            SetVibrato(preset.Vibrato ?? true);
-+            if (preset.ExpressionsEnabled.HasValue && _expressionSwitch != null)
-+            {
-+                _expressionSwitch.IsToggled = preset.ExpressionsEnabled.Value;
-+            }
++            _lastPresetIndex = 0;
 +        }
 +        finally
 +        {
 +            _syncing = false;
 +        }
++        SaveSettings();
++        RefreshSummary();
 +    }
 +
 +    private static List<AutoTunePreset> LoadCustomPresets()
@@ -1368,14 +2241,10 @@ index 0000000..d0f83f5
 +
 +    private List<string> BuildPresetNames()
 +    {
-+        var names = new List<string>(PresetNames);
-+        foreach (var preset in _customPresets)
++        var names = new List<string>();
++        foreach (var spec in _presets)
 +        {
-+            string label = preset.Name;
-+            if (names.Contains(label) && !string.IsNullOrEmpty(preset.Source))
-+            {
-+                label = $"{preset.Name}（{preset.Source}）";
-+            }
++            string label = spec.Name;
 +            string candidate = label;
 +            int suffix = 2;
 +            while (names.Contains(candidate))
@@ -1386,6 +2255,10 @@ index 0000000..d0f83f5
 +        }
 +        return names;
 +    }
++
++    #endregion
++
++    #region 参数写入
 +
 +    private static string ExpressionKey(string abbr) => "exp:" + abbr;
 +
@@ -1413,19 +2286,6 @@ index 0000000..d0f83f5
 +        return values;
 +    }
 +
-+    /// <summary>把表情滑杆全部复位到默认值（50%）。</summary>
-+    private void ResetExpressions()
-+    {
-+        foreach (var descriptor in _expressionDescriptors)
-+        {
-+            string key = ExpressionKey(descriptor.abbr);
-+            if (_defaults.TryGetValue(key, out double fallback))
-+            {
-+                SetValues((key, fallback));
-+            }
-+        }
-+    }
-+
 +    private void SetExpressions(params (string Abbr, double Pct)[] pairs)
 +    {
 +        foreach (var pair in pairs)
@@ -1441,21 +2301,32 @@ index 0000000..d0f83f5
 +
 +    private void SetValues(params (string Key, double Value)[] pairs)
 +    {
-+        foreach (var pair in pairs)
++        bool wasSyncing = _syncing;
++        _syncing = true;
++        try
 +        {
-+            if (!_values.ContainsKey(pair.Key))
++            foreach (var pair in pairs)
 +            {
-+                continue;
++                if (!_values.ContainsKey(pair.Key))
++                {
++                    continue;
++                }
++                double value = pair.Value;
++                if (_sliders.TryGetValue(pair.Key, out var slider))
++                {
++                    value = Math.Clamp(value, slider.Minimum, slider.Maximum);
++                    slider.Value = value;
++                }
++                _values[pair.Key] = value;
++                if (_valueLabels.TryGetValue(pair.Key, out var label))
++                {
++                    label.Text = Format(value, _units[pair.Key], _decimals[pair.Key]);
++                }
 +            }
-+            _values[pair.Key] = pair.Value;
-+            if (_sliders.TryGetValue(pair.Key, out var slider))
-+            {
-+                slider.Value = Math.Clamp(pair.Value, slider.Minimum, slider.Maximum);
-+            }
-+            if (_valueLabels.TryGetValue(pair.Key, out var label))
-+            {
-+                label.Text = Format(pair.Value, _units[pair.Key], _decimals[pair.Key]);
-+            }
++        }
++        finally
++        {
++            _syncing = wasSyncing;
 +        }
 +    }
 +
@@ -1491,6 +2362,7 @@ index 0000000..d0f83f5
 +            VibratoShiftPct = (float)Read("vibShift", 0),
 +            VibratoDriftPct = (float)Read("vibDrift", 0),
 +            VibratoVolLinkPct = (float)Read("vibVolLink", 0),
++            WritePitch = _pitchSwitch?.IsToggled ?? true,
 +            ApplyExpressions = _expressionSwitch?.IsToggled ?? false,
 +            Expressions = BuildExpressionValues(),
 +        };
@@ -1576,27 +2448,6 @@ index 0000000..d0f83f5
 +            hash = (hash ^ c) * 16777619;
 +        }
 +        return SavedPrefix + hash.ToString("x8") + ".";
-+    }
-+
-+    /// <summary>把面板恢复到出厂默认（自然预设、表情关闭），并记住这个状态。</summary>
-+    private void ResetAll()
-+    {
-+        _syncing = true;
-+        try
-+        {
-+            _presetPicker.SelectedIndex = 0;
-+        }
-+        finally
-+        {
-+            _syncing = false;
-+        }
-+        ApplyPreset(0);
-+        if (_expressionSwitch != null)
-+        {
-+            _expressionSwitch.IsToggled = false;
-+        }
-+        SaveSettings();
-+        RefreshSummary();
 +    }
 +
 +    /// <summary>把当前面板参数记下来，下次打开面板直接还原。</summary>
@@ -1709,7 +2560,8 @@ index 0000000..d0f83f5
 +        }
 +        try
 +        {
-+            var commands = AutoTuneEngine.BuildClearCommands(_part, Notes());
++            var project = DocManager.Inst.Project;
++            var commands = AutoTuneEngine.BuildClearCommands(project, _part, Notes());
 +            if (commands.Count == 0)
 +            {
 +                return;
@@ -1783,7 +2635,7 @@ index 0000000..d0f83f5
 +    }
 +}
 diff --git a/OpenUtauMobile/Views/EditPage.xaml b/OpenUtauMobile/Views/EditPage.xaml
-index 563fd3f..81e41a8 100644
+index 563fd3f..e791c77 100644
 --- a/OpenUtauMobile/Views/EditPage.xaml
 +++ b/OpenUtauMobile/Views/EditPage.xaml
 @@ -354,6 +354,9 @@
@@ -1796,11 +2648,28 @@ index 563fd3f..81e41a8 100644
                              <Grid RowDefinitions="40">
                                  <Button ImageSource="{DynamicResource magnet}" x:Name="ButtonPianoRollSnapToGrid" Style="{StaticResource CircularToolbarButtonStyle}" Clicked="ButtonPianoRollSnapToGrid_Clicked">
                                      <Button.Behaviors>
+@@ -367,6 +370,9 @@
+                             <Grid RowDefinitions="40" IsVisible="{Binding IsShowAudioTranscribeButton}">
+                                 <Button Text="干声转换" x:Name="ButtonAudioTranscribe" Style="{StaticResource CircularToolbarButtonStyle}" Clicked="ButtonAudioTranscribe_Clicked"/>
+                             </Grid>
++                            <Grid RowDefinitions="40" IsVisible="{Binding IsShowAudioTranscribeButton}">
++                                <Button Text="分离" x:Name="ButtonSeparate" Style="{StaticResource CircularToolbarButtonStyle}" Clicked="ButtonSeparate_Clicked"/>
++                            </Grid>
+                         </VerticalStackLayout>
+                     </Grid>
+ 
 diff --git a/OpenUtauMobile/Views/EditPage.xaml.cs b/OpenUtauMobile/Views/EditPage.xaml.cs
-index 107737b..b93221d 100644
+index 107737b..c4cfafc 100644
 --- a/OpenUtauMobile/Views/EditPage.xaml.cs
 +++ b/OpenUtauMobile/Views/EditPage.xaml.cs
-@@ -2816,6 +2816,24 @@ public partial class EditPage : ContentPage, ICmdSubscriber, IDisposable
+@@ -1,4 +1,5 @@
+-﻿using CommunityToolkit.Maui.Alerts;
++﻿using OpenUtauMobile.Utils.Separation;
++using CommunityToolkit.Maui.Alerts;
+ using CommunityToolkit.Maui.Views;
+ using OpenUtau.Api;
+ using OpenUtau.Core;
+@@ -2816,6 +2817,24 @@ public partial class EditPage : ContentPage, ICmdSubscriber, IDisposable
          }
      }
  
@@ -1825,3 +2694,322 @@ index 107737b..b93221d 100644
      public void UpdateRenderProgress(string workId, int renderedPhrases, int totalPhrases)
      {
          MainThread.BeginInvokeOnMainThread(() =>
+@@ -3004,6 +3023,79 @@ public partial class EditPage : ContentPage, ICmdSubscriber, IDisposable
+         PianoRollCanvas.InvalidateSurface();
+     }
+ 
++    /// <summary>
++    /// 分离人声 / 伴奏：把整首歌拆成两条音频分片，人声那条可以直接「干声转换」。
++    /// </summary>
++    private async void ButtonSeparate_Clicked(object sender, EventArgs e)
++    {
++        if (_viewModel.SelectedParts == null || _viewModel.SelectedParts.Count == 0
++            || _viewModel.SelectedParts[0] is not UWavePart wavePart)
++        {
++            return;
++        }
++        if (!SourceSeparator.IsInstalled(SeparationKind.Spleeter)
++            && !SourceSeparator.IsInstalled(SeparationKind.Uvr))
++        {
++            DocManager.Inst.ExecuteCmd(new ErrorMessageNotification(
++                "还没有分离模型：请先在依赖管理里安装 spleeter 或 uvr 模型包"));
++            return;
++        }
++
++        SeparationKind kind = SourceSeparator.IsInstalled(SeparationKind.Spleeter)
++            ? SeparationKind.Spleeter
++            : SeparationKind.Uvr;
++        bool hasSpleeter = SourceSeparator.IsInstalled(SeparationKind.Spleeter);
++        bool hasUvr = SourceSeparator.IsInstalled(SeparationKind.Uvr);
++        if (hasSpleeter && hasUvr)
++        {
++            string choice = await DisplayActionSheet("选择分离模型", "取消", null,
++                "Spleeter（快，质量中等）", "UVR（慢一些，质量更好）");
++            if (string.IsNullOrEmpty(choice) || choice == "取消")
++            {
++                return;
++            }
++            kind = choice.StartsWith("Spleeter") ? SeparationKind.Spleeter : SeparationKind.Uvr;
++        }
++
++        LoadingPopup popup = new(true);
++        this.ShowPopup(popup);
++        try
++        {
++            var project = DocManager.Inst.Project;
++            string projectDir = string.IsNullOrEmpty(project.FilePath)
++                ? PathManager.Inst.CachePath
++                : Path.GetDirectoryName(project.FilePath) ?? PathManager.Inst.CachePath;
++            string outDir = Path.Combine(projectDir, "Separated");
++
++            SeparationResult result = await Task.Run(() => SourceSeparator.Separate(
++                wavePart.FilePath, outDir, kind,
++                (progress, message) => popup.Update(progress, message)));
++
++            AddSeparatedPart(project, result.VocalsPath, wavePart.position);
++            AddSeparatedPart(project, result.AccompanimentPath, wavePart.position);
++            await popup.Finish();
++            await Toast.Make("分离完成：人声和伴奏各一条分片", CommunityToolkit.Maui.Core.ToastDuration.Short).Show();
++        }
++        catch (Exception ex)
++        {
++            Log.Error(ex, "分离失败");
++            await popup.Finish();
++            DocManager.Inst.ExecuteCmd(new ErrorMessageNotification("分离失败：", ex));
++        }
++    }
++
++    private static void AddSeparatedPart(UProject project, string path, int position)
++    {
++        var part = new UWavePart { FilePath = path, position = position };
++        part.Load(project);
++        UTrack track = new(project) { TrackNo = project.tracks.Count };
++        part.trackNo = track.TrackNo;
++        DocManager.Inst.StartUndoGroup();
++        DocManager.Inst.ExecuteCmd(new AddTrackCommand(project, track));
++        DocManager.Inst.ExecuteCmd(new AddPartCommand(project, part));
++        DocManager.Inst.EndUndoGroup();
++    }
++
+     private async void ButtonAudioTranscribe_Clicked(object sender, EventArgs e)
+     {
+         if (_viewModel.SelectedParts == null || _viewModel.SelectedParts.Count == 0 || _viewModel.SelectedParts[0] is not UWavePart wavePart)
+diff --git a/OpenUtauMobile/Views/LyricFillPage.cs b/OpenUtauMobile/Views/LyricFillPage.cs
+new file mode 100644
+index 0000000..3325d82
+--- /dev/null
++++ b/OpenUtauMobile/Views/LyricFillPage.cs
+@@ -0,0 +1,129 @@
++using CommunityToolkit.Maui.Alerts;
++using CommunityToolkit.Maui.Core;
++using OpenUtau.Core;
++using OpenUtau.Core.Ustx;
++using OpenUtauMobile.Utils.AutoTune;
++using Serilog;
++
++namespace OpenUtauMobile.Views;
++
++/// <summary>
++/// 按顺序填歌词：输入日文（假名）会自动切成罗马音，一个音一份。
++/// </summary>
++public class LyricFillPage : ContentPage
++{
++    private readonly UVoicePart _part;
++    private readonly List<UNote> _notes;
++    private Editor _input = null!;
++    private Label _preview = null!;
++
++    public LyricFillPage(UVoicePart part, List<UNote> notes)
++    {
++        _part = part;
++        _notes = notes;
++        Title = "填歌词";
++
++        _input = new Editor
++        {
++            Placeholder = "粘贴或输入歌词，例如：きみのこえ",
++            HeightRequest = 120,
++            FontSize = 15,
++        };
++        _input.TextChanged += (s, e) => UpdatePreview();
++
++        _preview = new Label
++        {
++            FontSize = 12,
++            TextColor = Colors.Gray,
++            Text = "转换结果会显示在这里",
++        };
++
++        var fill = new Button { Text = "按顺序填入", HorizontalOptions = LayoutOptions.Fill };
++        fill.Clicked += OnFillClicked;
++
++        var cancel = new Button { Text = "取消", HorizontalOptions = LayoutOptions.Fill };
++        cancel.Clicked += async (s, e) => await Navigation.PopModalAsync();
++
++        var body = new VerticalStackLayout
++        {
++            Padding = new Thickness(16, 8, 16, 8),
++            Spacing = 8,
++        };
++        body.Children.Add(new Label
++        {
++            Text = $"将按时间顺序填入当前作用范围的 {_notes.Count} 个音符。",
++            FontSize = 12,
++            TextColor = Colors.Gray,
++        });
++        body.Children.Add(_input);
++        body.Children.Add(_preview);
++
++        var footer = new Grid
++        {
++            Padding = new Thickness(16, 8, 16, 16),
++            ColumnSpacing = 8,
++            ColumnDefinitions =
++            {
++                new ColumnDefinition(GridLength.Star),
++                new ColumnDefinition(new GridLength(2, GridUnitType.Star)),
++            },
++        };
++        footer.Children.Add(cancel);
++        footer.Children.Add(fill);
++        Grid.SetColumn(fill, 1);
++
++        var root = new Grid
++        {
++            RowDefinitions =
++            {
++                new RowDefinition(new GridLength(1, GridUnitType.Star)),
++                new RowDefinition(GridLength.Auto),
++            },
++        };
++        root.Children.Add(new ScrollView { Content = body });
++        root.Children.Add(footer);
++        Grid.SetRow(footer, 1);
++        Content = root;
++    }
++
++    private void UpdatePreview()
++    {
++        var tokens = KanaLyrics.ToRomajiTokens(_input.Text ?? string.Empty);
++        _preview.Text = tokens.Count == 0
++            ? "转换结果会显示在这里"
++            : $"{tokens.Count} 个音：{string.Join(" ", tokens)}";
++    }
++
++    private async void OnFillClicked(object? sender, EventArgs e)
++    {
++        var tokens = KanaLyrics.ToRomajiTokens(_input.Text ?? string.Empty);
++        if (tokens.Count == 0 || _notes.Count == 0)
++        {
++            await Toast.Make("先输入歌词", ToastDuration.Short).Show();
++            return;
++        }
++        int count = Math.Min(tokens.Count, _notes.Count);
++        try
++        {
++            DocManager.Inst.StartUndoGroup(deferValidate: true);
++            try
++            {
++                DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(
++                    _part, _notes.Take(count).ToArray(), tokens.Take(count).ToArray()));
++                DocManager.Inst.EndUndoGroup();
++            }
++            catch
++            {
++                DocManager.Inst.RollBackUndoGroup();
++                throw;
++            }
++            await Toast.Make($"已填入 {count} 个音符", ToastDuration.Short).Show();
++            await Navigation.PopModalAsync();
++        }
++        catch (Exception ex)
++        {
++            Log.Error(ex, "填歌词失败");
++            await DisplayAlert("填歌词失败", ex.Message, "好");
++        }
++    }
++}
+diff --git a/OpenUtauMobile/Views/PresetStackPage.cs b/OpenUtauMobile/Views/PresetStackPage.cs
+new file mode 100644
+index 0000000..6651f3c
+--- /dev/null
++++ b/OpenUtauMobile/Views/PresetStackPage.cs
+@@ -0,0 +1,98 @@
++using Microsoft.Maui;
++using Microsoft.Maui.Controls;
++using Microsoft.Maui.Graphics;
++
++namespace OpenUtauMobile.Views;
++
++/// <summary>
++/// 叠加预设：勾选多个预设，按列表顺序依次应用（后面的覆盖前面的同名参数）。
++/// </summary>
++public class PresetStackPage : ContentPage
++{
++    private readonly List<CheckBox> _boxes = new();
++    private readonly Action<IReadOnlyList<int>?> _done;
++
++    public PresetStackPage(IReadOnlyList<string> names, Action<IReadOnlyList<int>?> done)
++    {
++        _done = done;
++        Title = "叠加预设";
++
++        var list = new VerticalStackLayout { Padding = new Thickness(16, 8, 16, 8), Spacing = 2 };
++        list.Children.Add(new Label
++        {
++            Text = "勾选要叠加的预设，按顺序应用；后面的会覆盖前面的同名参数。",
++            FontSize = 12,
++            TextColor = Colors.Gray,
++            Margin = new Thickness(0, 0, 0, 8),
++        });
++
++        for (int i = 0; i < names.Count; i++)
++        {
++            var row = new Grid
++            {
++                ColumnDefinitions =
++                {
++                    new ColumnDefinition(new GridLength(36)),
++                    new ColumnDefinition(GridLength.Star),
++                },
++                Margin = new Thickness(0, 2),
++            };
++            var box = new CheckBox();
++            var label = new Label { Text = names[i], FontSize = 14, VerticalOptions = LayoutOptions.Center };
++            row.Children.Add(box);
++            row.Children.Add(label);
++            Grid.SetColumn(label, 1);
++            list.Children.Add(row);
++            _boxes.Add(box);
++        }
++
++        var apply = new Button { Text = "应用叠加", HorizontalOptions = LayoutOptions.Fill };
++        apply.Clicked += async (s, e) =>
++        {
++            var picked = new List<int>();
++            for (int i = 0; i < _boxes.Count; i++)
++            {
++                if (_boxes[i].IsChecked)
++                {
++                    picked.Add(i);
++                }
++            }
++            _done(picked);
++            await Navigation.PopModalAsync();
++        };
++
++        var cancel = new Button { Text = "取消", HorizontalOptions = LayoutOptions.Fill };
++        cancel.Clicked += async (s, e) =>
++        {
++            _done(null);
++            await Navigation.PopModalAsync();
++        };
++
++        var footer = new Grid
++        {
++            Padding = new Thickness(16, 8, 16, 16),
++            ColumnSpacing = 8,
++            ColumnDefinitions =
++            {
++                new ColumnDefinition(GridLength.Star),
++                new ColumnDefinition(new GridLength(2, GridUnitType.Star)),
++            },
++        };
++        footer.Children.Add(cancel);
++        footer.Children.Add(apply);
++        Grid.SetColumn(apply, 1);
++
++        var root = new Grid
++        {
++            RowDefinitions =
++            {
++                new RowDefinition(GridLength.Star),
++                new RowDefinition(GridLength.Auto),
++            },
++        };
++        root.Children.Add(new ScrollView { Content = list });
++        root.Children.Add(footer);
++        Grid.SetRow(footer, 1);
++        Content = root;
++    }
++}
