@@ -44,33 +44,31 @@ OpenUtau Mobile 本身没有调音面板，也没有插件接口能挂调音功�
 - 输入日文假名，自动按音切分并转罗马音（きみのこえ → ki mi no ko e）
 - 也支持直接输入空格分隔的罗马音
 
-## 与原版的差异（文件级）
+## 与原版的差异
 
-新增：
+原版只有钢琴卷帘和基础的音符编辑，没有任何调音功能。这个版本在不动其他功能的前提下加了三块。
 
-| 文件 | 作用 |
-| --- | --- |
-| `OpenUtauMobile/Utils/AutoTune/AutoTuneEngine.cs` | 音高 / 颤音 / 表情 / 清除的算法与命令 |
-| `OpenUtauMobile/Utils/AutoTune/AutoTunePresets.cs` | 18 个内置预设（部分参数，可叠加） |
-| `OpenUtauMobile/Utils/AutoTune/AutoTunePresetStore.cs` | 读取 `.oudep` 预设包 |
-| `OpenUtauMobile/Utils/AutoTune/KanaLyrics.cs` | 假名 → 按音切分的罗马音 |
-| `OpenUtauMobile/Utils/Separation/SourceSeparator.cs` | STFT / iSTFT + Spleeter / UVR 分离 |
-| `OpenUtauMobile/Views/AutoTunePage.cs` | 调音面板 |
-| `OpenUtauMobile/Views/PresetStackPage.cs` | 叠加预设的多选页 |
-| `OpenUtauMobile/Views/LyricFillPage.cs` | 填歌词页 |
+**一、调音面板。** 钢琴卷帘的工具栏里多了一个「调音」按钮，点开是一整页参数：滑音长度、滑音提前量、起音下探、过冲、随机音准；颤音的长度、周期、深度、淡入、淡出、相位、漂移、音量联动；以及工程里注册的全部表情（力度、性别、气声、张力、声线、音量、起音、衰减、低通、归一化、调制等）。曲线类表情写进对应表情车道，数值类写到音符上。
 
-修改：
+面板里带 18 个内置预设，并且支持叠加——勾选多个预设按顺序套用，后面的覆盖前面的同名参数。作用范围可以在「全部音符」和「仅选中」之间切换；参数按工程文件分别记住，换文件不会串；「重置」一键回默认，「清除」把音高、颤音、表情一起恢复成没调教的样子。音高、颤音、表情还各自有开关，可以只写其中一部分。
 
-| 文件 | 改动 |
-| --- | --- |
-| `OpenUtauMobile/Views/EditPage.xaml` | 工具栏加「调音」「分离」按钮 |
-| `OpenUtauMobile/Views/EditPage.xaml.cs` | 打开调音面板、传选中音符、分离处理 |
+**二、人声分离。** 选中一条音频分片后，工具栏会多一个「分离」按钮，用 Spleeter 或 UVR 模型把整首歌拆成「人声」和「伴奏」两条音频分片；人声那条再点原版就有的「干声转换」，就能自动画出音符。分离用分块 STFT 加 ONNX 推理，内存占用不随歌曲长度增长。
 
-基线提交：`17a86f602e054c345841684224903004eff1f536`（1.1.7）。
+**三、按顺序填歌词。** 调音面板里可以输入日文假名，自动按音切分并转成罗马音，一个音填一个音符；也支持直接输入空格分隔的罗马音。
+
+为了接上这三块，编辑器界面多了「调音」和「分离」两个入口，编辑页也加了对应的处理。除此之外没有动原版的音素化、渲染、轨道、声库等任何逻辑。生成的数据仍然是工程里真实的音高锚点、颤音参数和表情，导回桌面版 OpenUtau 可以继续编辑。
 
 ## 编译
 
-补丁只是源码，必须用电脑或云端编译一次：
+**已经编译好了，安装包在 Releases 里，大概率不会更新，除非有重大 bug。**
+
+Releases 里的 APK 是用 GitHub Actions 编的：
+
+- 工作流配置：`.github/workflows/build-apk.yml`
+- 使用的补丁：仓库根目录的 `autotune.patch`
+- 编译参数：`Release` + `android-arm64` + `AndroidPackageFormat=apk` + `AndroidKeyStore=false`
+
+想自己编一版的话，把 `autotune.patch` 打到 1.1.7 的源码上再编译：
 
 ```bash
 git clone https://github.com/vocoder712/OpenUtauMobile.git
@@ -83,10 +81,8 @@ dotnet publish OpenUtauMobile/OpenUtauMobile.csproj \
   -p:AndroidPackageFormat=apk -p:AndroidKeyStore=false
 ```
 
-或用 GitHub Actions：把 `autotune.patch` 放仓库根目录，工作流放 `.github/workflows/`，手动跑一次。
-
 > **必须用 Release 编译。** Debug 是「快速部署」包，程序集不打进 APK，单独安装会秒闪退。
-> 装之前先卸载原版（包名相同、签名不同会提示「应用未安装」）。
+> 装之前先卸掉原版 OpenUtau Mobile（包名相同、签名不同会提示「应用未安装」）。
 
 ## 依赖包（不放进 APK）
 
